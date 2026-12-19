@@ -1,0 +1,4 @@
+yontem,k,silhouette,inertia,kume_boyutlari,en_buyuk_kume_orani_yuzde,en_kucuk_kume_boyutu,ari_ham_ile
+Ölçeklemesiz (ham),3,0.4784,80332413843.02,330/60/50,75.0,50,1.0
+StandardScaler,3,0.5483,1608.43,393/45/2,89.3,2,0.4945
+log1p + StandardScaler,3,0.2594,1553.42,213/147/80,48.4,80,0.1096

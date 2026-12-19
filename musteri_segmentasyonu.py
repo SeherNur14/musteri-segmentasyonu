@@ -15,12 +15,14 @@ import matplotlib.pyplot as plt  # grafik çizme arayüzü
 import numpy as np  # sayısal işlemler (log dönüşümü, diziler)
 import pandas as pd  # tablo (DataFrame) işlemleri
 from sklearn.cluster import KMeans  # K-Means kümeleme algoritması
+from sklearn.decomposition import PCA  # 6 boyutu 2 boyuta indirmek için
 from sklearn.metrics import adjusted_rand_score  # iki kümelemenin benzerlik ölçüsü
 from sklearn.metrics import silhouette_score  # küme kalitesi ölçüsü (-1 ile 1 arası)
 from sklearn.preprocessing import StandardScaler  # z-skoru ölçekleme
 
 RANDOM_STATE = 42  # rastgelelik sabit kalsın, her çalıştırmada aynı sonuç çıksın
-K_BONUS = 4  # bonus karşılaştırmada kullanılan GEÇİCİ küme sayısı (Commit 3'te k_opt olacak)
+K_OPT = 3  # SEÇİLEN KÜME SAYISI -> elbow/silhouette grafiğine bakıp kendin karar ver
+K_MIN, K_MAX = 2, 10  # taranacak küme sayısı aralığı (K_MAX dahil)
 DATA_PATH = os.path.join("data", "Wholesale customers data.csv")  # yerel veri dosyasının yolu
 DATA_URL = (  # yerel dosya yoksa indirilecek resmi UCI bağlantısı
     "https://archive.ics.uci.edu/ml/machine-learning-databases/"
@@ -66,20 +68,105 @@ def run_eda(df):
     print("\n=== HARCAMA SÜTUNLARI ÖZETİ ===")  # başlık yazdır
     print(ozet[["mean", "50%", "max", "carpiklik", "varyans_payi_yuzde"]].to_string())  # önemli sütunları göster
 
+def build_scaled_features(df):
+    """Ana model için log1p + StandardScaler uygulanmış matrisi üretir."""
+    X_raw = df[SPENDING_COLS]  # ham harcama matrisi
+    X_log = np.log1p(X_raw)  # log(1+x): sağa çarpıklığı azaltır, 0 değerinde de çalışır
+    return StandardScaler().fit_transform(X_log)  # her sütunu ort=0, std=1 yap
+
 # K-MEANS YARDIMCI FONKSİYONU
-def fit_kmeans(X, k):
+def fit_kmeans(X, k, seed=RANDOM_STATE):
     """K-Means eğitir; kümeleri büyükten küçüğe yeniden numaralandırır."""
     model = KMeans(
         n_clusters=k,  # kaç küme çıkarılacak
         init="k-means++",  # başlangıç merkezlerini birbirinden uzak seç (akıllı başlangıç)
         n_init=10,  # 10 farklı başlangıç dene, en düşük inertia'lı olanı al
-        random_state=RANDOM_STATE,  # sonuç tekrarlanabilir olsun
+        random_state=seed,  # sonuç tekrarlanabilir olsun
     )
     labels = model.fit_predict(X)  # modeli eğit ve her müşteriye küme numarası ata
-    order = pd.Series(labels).value_counts().index  # kümeleri büyükten küçüğe sırala
+    order = pd.Series(labels).value_counts().index.to_numpy()  # kümeleri büyükten küçüğe sırala
     remap = {old: new for new, old in enumerate(order)}  # eski numara -> yeni numara sözlüğü
     labels = np.array([remap[l] for l in labels])  # etiketleri yeni numaralarla değiştir
-    return model, labels  # modeli ve düzenlenmiş etiketleri döndür
+    centers = model.cluster_centers_[order]  # merkezleri de aynı sıraya diz
+    return model, labels, centers  # modeli ve düzenlenmiş etiketleri döndür
+
+def select_k(X_scaled):
+    """k=2..10 için inertia ve silhouette hesaplar, tabloyu ve grafiği kaydeder."""
+    rows = []  # her k için sonuç satırı burada toplanacak
+    for k in range(K_MIN, K_MAX + 1):  # k = 2, 3, ..., 10
+        model, labels, _ = fit_kmeans(X_scaled, k)  # modeli eğit
+        rows.append({
+            "k": k,  # küme sayısı
+            "inertia": model.inertia_,  # küme içi kareler toplamı (WCSS), küçük = sıkı kümeler
+            "silhouette": silhouette_score(X_scaled, labels),  # -1..1, büyük = ayrık kümeler
+        })
+    metrics = pd.DataFrame(rows).round(4)  # listeyi tabloya çevir
+    metrics.to_csv(os.path.join(OUT_DIR, "k_secim_metrikleri.csv"), index=False)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))  # yan yana iki grafik
+    axes[0].plot(metrics["k"], metrics["inertia"], marker="o")  # Elbow eğrisi
+    axes[0].set_title("Elbow Yöntemi (Inertia)")  # başlık
+    axes[0].set_xlabel("Küme sayısı (k)")  # x ekseni
+    axes[0].set_ylabel("Inertia (WCSS)")  # y ekseni
+    axes[1].plot(metrics["k"], metrics["silhouette"], marker="o", color="darkgreen")
+    axes[1].set_title("Silhouette Skoru")  # başlık
+    axes[1].set_xlabel("Küme sayısı (k)")  # x ekseni
+    axes[1].set_ylabel("Silhouette")  # y ekseni
+    for ax in axes:  # iki grafiğe de seçilen k'yi gösteren dikey çizgi çiz
+        ax.axvline(K_OPT, color="red", linestyle="--", label=f"Seçilen k = {K_OPT}")
+        ax.legend()  # etiketleri göster
+    fig.tight_layout()  # yazılar üst üste binmesin
+    fig.savefig(os.path.join(OUT_DIR, "elbow_silhouette.png"), dpi=150)  # PNG olarak kaydet
+    plt.close(fig)  # belleği boşalt
+
+    # k=2 genelde en yüksek silhouette'i verir ama çoğunlukla sadece Channel ayrımını bulur.
+    # Bu yüzden k>=3 içindeki en iyi skoru ipucu olarak yazdırıyoruz.
+    best = metrics[metrics["k"] >= 3].sort_values("silhouette", ascending=False).iloc[0]
+    print("\n=== K SEÇİMİ ===")
+    print(metrics.to_string(index=False))
+    print(f"İpucu: k>=3 içinde en yüksek silhouette k={int(best['k'])} "
+          f"({best['silhouette']}). Seçilen K_OPT = {K_OPT}")
+    return metrics
+
+
+def check_stability(X_scaled):
+    """Farklı rastgele başlangıçlarla etiketlerin ne kadar tutarlı olduğunu ölçer (ARI)."""
+    _, ref_labels, _ = fit_kmeans(X_scaled, K_OPT, seed=RANDOM_STATE)  # referans kümeleme
+    aris = []  # her tohum için ARI değerleri
+    for seed in [0, 1, 2, 3, 4]:  # 5 farklı rastgele başlangıç
+        _, lab, _ = fit_kmeans(X_scaled, K_OPT, seed=seed)  # o tohumla kümele
+        aris.append(adjusted_rand_score(ref_labels, lab))  # 1 = birebir aynı gruplama
+    print(f"Kararlılık (ARI) ortalama={np.mean(aris):.3f}, en düşük={np.min(aris):.3f}")
+    return float(np.mean(aris)), float(np.min(aris))
+
+
+def final_model_and_pca(df, X_scaled):
+    """Nihai K-Means'i eğitir, kümeleri df'e ekler ve PCA grafiğini çizer."""
+    model, labels, centers = fit_kmeans(X_scaled, K_OPT)  # nihai model
+    df["Cluster"] = labels  # her müşterinin küme numarasını tabloya ekle
+    sil = silhouette_score(X_scaled, labels)  # nihai silhouette
+
+    pca = PCA(n_components=2, random_state=RANDOM_STATE)  # 6 boyut -> 2 boyut
+    coords = pca.fit_transform(X_scaled)  # müşterilerin 2B koordinatları
+    center_coords = pca.transform(centers)  # küme merkezlerinin 2B koordinatları
+    var_ratio = pca.explained_variance_ratio_  # her bileşenin açıkladığı varyans oranı
+
+    fig, ax = plt.subplots(figsize=(8, 6))  # tek grafik
+    scatter = ax.scatter(coords[:, 0], coords[:, 1], c=labels, cmap="tab10", s=18, alpha=0.7)
+    ax.scatter(center_coords[:, 0], center_coords[:, 1], c="black", marker="X", s=200,
+               label="Küme merkezi")  # merkezleri büyük X ile göster
+    ax.set_xlabel(f"PC1 (%{var_ratio[0] * 100:.1f} varyans)")  # x ekseni + açıklanan varyans
+    ax.set_ylabel(f"PC2 (%{var_ratio[1] * 100:.1f} varyans)")  # y ekseni + açıklanan varyans
+    ax.set_title(f"K-Means Kümeleri (k={K_OPT}) - PCA 2B Görünüm")  # başlık
+    ax.legend(*scatter.legend_elements(), title="Küme", loc="upper right")  # küme renk açıklaması
+    ax.add_artist(ax.legend(handles=[plt.Line2D([], [], marker="X", color="black",
+                                                linestyle="", label="Küme merkezi")],
+                            loc="lower right"))  # merkez işareti için ikinci açıklama
+    fig.tight_layout()  # yerleşimi düzelt
+    fig.savefig(os.path.join(OUT_DIR, "kume_pca_grafigi.png"), dpi=150)  # kaydet
+    plt.close(fig)  # belleği boşalt
+
+    return model, sil, var_ratio
 
 #BONUS: ÖLÇEKLEMESİZ vs ÖLÇEKLEMELİ KARŞILAŞTIRMA
 def run_scaling_comparison(df):
@@ -92,13 +179,13 @@ def run_scaling_comparison(df):
     }
     results, profiles, all_labels = [], [], {}  # sonuçları toplayacak boş listeler/sözlük
     for name, X in feature_sets.items():  # her yöntem için döngü
-        model, labels = fit_kmeans(X, K_BONUS)  # aynı k ile K-Means çalıştır
+        model, labels, _ = fit_kmeans(X, K_OPT)  # aynı k ile K-Means çalıştır
         all_labels[name] = labels  # etiketleri sakla (ARI hesabı için)
-        sizes = np.bincount(labels, minlength=K_BONUS)  # her kümedeki müşteri sayısı
+        sizes = np.bincount(labels, minlength=K_OPT)  # her kümedeki müşteri sayısı
 
         results.append({  # bu yöntemin özet satırı
             "yontem": name,  # yöntemin adı
-            "k": K_BONUS,  # kullanılan küme sayısı
+            "k": K_OPT,  # kullanılan küme sayısı
             "silhouette": round(silhouette_score(X, labels), 4),  # kendi uzayında silhouette skoru
             "inertia": round(model.inertia_, 2),  # küme içi kareler toplamı (ölçekler arası kıyaslanamaz)
             "kume_boyutlari": "/".join(map(str, sizes)),  # örn. "319/75/27/19"
@@ -122,7 +209,7 @@ def run_scaling_comparison(df):
         os.path.join(OUT_DIR, "olcekleme_kume_ortalamalari.csv"), index=False, encoding="utf-8"
     )
 
-    print(f"\n=== ÖLÇEKLEME KARŞILAŞTIRMASI (k={K_BONUS}) ===")  # başlık yazdır
+    print(f"\n=== ÖLÇEKLEME KARŞILAŞTIRMASI (k={K_OPT}) ===")  # başlık yazdır
     print(sonuc.to_string(index=False))  # karşılaştırma tablosunu göster
     print("\nNot: Silhouette değerleri farklı uzaylarda hesaplandığı için birebir kıyaslanamaz.")  # uyarı
 
@@ -138,7 +225,7 @@ def plot_comparison(results):
         ax.bar_label(bars)  # çubukların üstüne müşteri sayısını yaz
         ax.set_title(f"{r['yontem']}\nSilhouette = {r['silhouette']}")  # başlık: yöntem + silhouette
         ax.set_ylabel("Müşteri sayısı")  # y ekseni etiketi
-    fig.suptitle(f"Ölçeklemenin küme boyutlarına etkisi (k={K_BONUS})")  # genel başlık
+    fig.suptitle(f"Ölçeklemenin küme boyutlarına etkisi (k={K_OPT})")  # genel başlık
     fig.tight_layout()  # yazıların üst üste binmesini engelle
     fig.savefig(os.path.join(OUT_DIR, "olcekleme_karsilastirma.png"), dpi=150)  # PNG olarak kaydet
     plt.close(fig)  # belleği boşalt
@@ -147,5 +234,9 @@ def plot_comparison(results):
 if __name__ == "__main__":  # dosya doğrudan çalıştırılırsa burası işler
     data = load_data()  # 1) veriyi oku
     run_eda(data)  # 2) kalite kontrol + özet tablo
-    run_scaling_comparison(data)  # 3) bonus karşılaştırma
+    X_scaled = build_scaled_features(data)  # 3) log1p + StandardScaler uygula
+    select_k(X_scaled)  # 4) k=2..10 için elbow + silhouette taraması
+    check_stability(X_scaled)  # 5) farklı tohumlarla kararlılık (ARI) kontrolü
+    final_model_and_pca(data, X_scaled)  # 6) nihai model + PCA grafiği
+    run_scaling_comparison(data)  # 7) bonus karşılaştırma
     print(f"\nTamamlandı. Çıktılar '{OUT_DIR}/' klasörüne yazıldı.")  # bitiş mesajı
