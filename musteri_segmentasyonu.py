@@ -7,6 +7,7 @@ COMMIT 2: Keşifsel veri analizi (EDA) + ölçeklemesiz / ölçeklemeli K-Means 
 """
 #KÜTÜPHANELER VE SABİTLER
 import os  # klasör ve dosya işlemleri için
+import json  # metrikleri JSON dosyasına yazmak için
 
 import matplotlib  # grafik kütüphanesinin ana paketi
 
@@ -23,6 +24,31 @@ from sklearn.preprocessing import StandardScaler  # z-skoru ölçekleme
 RANDOM_STATE = 42  # rastgelelik sabit kalsın, her çalıştırmada aynı sonuç çıksın
 K_OPT = 3  # SEÇİLEN KÜME SAYISI -> elbow/silhouette grafiğine bakıp kendin karar ver
 K_MIN, K_MAX = 2, 10  # taranacak küme sayısı aralığı (K_MAX dahil)
+KUME_ADLARI_MANUEL = {
+    0: "Taze ve donmuş ağırlıklı Horeca",
+    1: "Yüksek hacimli geniş sepet",
+    2: "Bakkaliye ve temizlik odaklı,düşük taze harcamalı",
+}  # kendi isimlerin için: {0: "Toptancı", 1: "Küçük market"} gibi doldur
+ONERI_MANUEL = {
+    0: "Günlük teslimat ve taze/donmuş ürün kampanyaları sun; süt ve bakkaliye için çapraz satış öner.",
+    1: "Toplu alım indirimi ve sadakat sözleşmesi ile büyük sepetli müşterileri elde tut.",
+    2: "Bakkaliye ve temizlik/kağıt ürünlerini paket halinde, koli bazlı fiyatla sat.",
+}
+
+KATEGORI_TR = {  # sütun adı -> Türkçe ad
+    "Fresh": "Taze ürün", "Milk": "Süt ürünleri", "Grocery": "Bakkaliye",
+    "Frozen": "Donmuş ürün", "Detergents_Paper": "Deterjan/kağıt", "Delicassen": "Şarküteri",
+}
+
+ONERI = {  # baskın harcama kalemine göre pazarlama önerisi (taslak, kendin düzenleyebilirsin)
+    "Fresh": "Günlük/sık teslimat ve taze ürün kampanyaları sun.",
+    "Milk": "Süt ürünlerinde toplu alım indirimi ve soğuk zincir garantisi sun.",
+    "Grocery": "Bakkaliye ürünlerinde koli bazlı fiyat ve abonelik sipariş sistemi sun.",
+    "Frozen": "Donmuş ürünlerde mevsimsel kampanya ve ücretsiz dondurucu tedariki sun.",
+    "Detergents_Paper": "Temizlik/kağıt ürünlerini paket (bundle) halinde sat.",
+    "Delicassen": "Şarküteri ürünlerinde deneme paketleri ve özel ürün tanıtımı yap.",
+}
+
 DATA_PATH = os.path.join("data", "Wholesale customers data.csv")  # yerel veri dosyasının yolu
 DATA_URL = (  # yerel dosya yoksa indirilecek resmi UCI bağlantısı
     "https://archive.ics.uci.edu/ml/machine-learning-databases/"
@@ -168,6 +194,78 @@ def final_model_and_pca(df, X_scaled):
 
     return model, sil, var_ratio
 
+def build_segment_profile(df):
+    """Her kümenin ortalama harcamasını orijinal birimlerde (m.u.) hesaplar ve kaydeder."""
+    sayilar = df["Cluster"].value_counts().sort_index()  # kümelerin müşteri sayıları
+    profil = df.groupby("Cluster")[SPENDING_COLS].mean().round(0)  # küme başına ortalama harcama
+    profil.insert(0, "Musteri_Sayisi", sayilar)  # müşteri sayısı sütunu
+    profil.insert(1, "Oran_Yuzde", (sayilar / len(df) * 100).round(1))  # veri içindeki payı
+    profil["Perakende_Orani_Yuzde"] = (  # kümedeki Perakende (Channel=2) müşteri oranı
+        df.groupby("Cluster")["Channel"].apply(lambda s: (s == 2).mean() * 100).round(1)
+    )
+    profil.to_csv(os.path.join(OUT_DIR, "segment_profil_tablosu.csv"))  # CSV olarak kaydet
+    return profil
+
+
+def channel_crosstab(df):
+    """Kümeler ile Channel (Horeca/Perakende) arasındaki örtüşmeyi gösterir (doğrulama)."""
+    kanal = df["Channel"].map({1: "Horeca", 2: "Perakende"})  # sayıları isme çevir
+    tablo = pd.crosstab(df["Cluster"], kanal)  # satır: küme, sütun: kanal
+    tablo.to_csv(os.path.join(OUT_DIR, "kume_channel_capraz_tablo.csv"))  # kaydet
+    print("\n=== KÜME x CHANNEL ÇAPRAZ TABLOSU ===")
+    print(tablo.to_string())
+    return tablo
+
+
+def name_clusters(df, profil):
+    """Küme adı ve pazarlama önerisi üretir (taslak; KUME_ADLARI_MANUEL ile ezilebilir)."""
+    genel = df[SPENDING_COLS].mean()  # tüm müşterilerin ortalama harcaması
+    oran = profil[SPENDING_COLS] / genel  # küme ortalaması / genel ortalama (1'den büyük = ortalamanın üstü)
+    adlar, oneriler = {}, {}  # küme -> ad, küme -> öneri
+    for c in profil.index:  # her küme için
+        sirali = oran.loc[c].sort_values(ascending=False)  # en yüksek orandan en düşüğe
+        guclu = [k for k in sirali.index[:2] if sirali[k] > 1.2]  # ortalamanın %20+ üstündeki ilk 2 kalem
+        if guclu:  # belirgin bir baskın kalem varsa
+            ad = " + ".join(KATEGORI_TR[k] for k in guclu) + " ağırlıklı"  # örn. "Taze ürün ağırlıklı"
+            oneri = ONERI[guclu[0]]  # en baskın kalemin önerisi
+        else:  # hiçbir kalem belirgin değilse
+            ad = "Dengeli / düşük harcama"  # genel ad
+            oneri = "Genel kampanyalar ve ilk sipariş indirimi ile sipariş sıklığını artır."
+        ad = KUME_ADLARI_MANUEL.get(c, ad)  # elle yazdığın ad varsa onu kullan
+        oneri = ONERI_MANUEL.get(c, oneri)  # elle yazdığın öneri varsa onu kullan
+        adlar[c] = f"Küme {c} - {ad}"  # numarayı başa ekle (aynı ad çıksa bile karışmaz)
+        oneriler[c] = oneri
+    return adlar, oneriler
+
+
+def write_report_and_metrics(df, profil, adlar, oneriler, stab, sil, var_ratio):
+    """oneri_raporu.md ve metrikler.json dosyalarını yazar."""
+    satirlar = [f"# Müşteri Segmentasyonu Öneri Raporu (k={K_OPT})", ""]  # başlık
+    for c in profil.index:  # her küme için bir bölüm
+        satirlar += [
+            f"## {adlar[c]}",
+            f"- Müşteri sayısı: {int(profil.loc[c, 'Musteri_Sayisi'])} (%{profil.loc[c, 'Oran_Yuzde']})",
+            f"- Perakende oranı: %{profil.loc[c, 'Perakende_Orani_Yuzde']}",
+            "- Ortalama harcama (m.u.): " + ", ".join(
+                f"{KATEGORI_TR[k]}={int(profil.loc[c, k])}" for k in SPENDING_COLS),
+            f"- Öneri: {oneriler[c]}",
+            "",
+        ]
+    with open(os.path.join(OUT_DIR, "oneri_raporu.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(satirlar))  # markdown dosyasını yaz
+
+    metrikler = {  # rapora yazacağın temel sayılar
+        "k": K_OPT,
+        "silhouette": round(float(sil), 4),
+        "ari_ortalama": round(stab[0], 4),
+        "ari_en_dusuk": round(stab[1], 4),
+        "pca_varyans_pc1": round(float(var_ratio[0]), 4),
+        "pca_varyans_pc2": round(float(var_ratio[1]), 4),
+        "kume_boyutlari": {int(c): int(profil.loc[c, "Musteri_Sayisi"]) for c in profil.index},
+    }
+    with open(os.path.join(OUT_DIR, "metrikler.json"), "w", encoding="utf-8") as f:
+        json.dump(metrikler, f, ensure_ascii=False, indent=2)  # JSON olarak kaydet
+
 #BONUS: ÖLÇEKLEMESİZ vs ÖLÇEKLEMELİ KARŞILAŞTIRMA
 def run_scaling_comparison(df):
     """Aynı k ile ham, StandardScaler ve log1p+StandardScaler kümelemelerini karşılaştırır."""
@@ -236,7 +334,13 @@ if __name__ == "__main__":  # dosya doğrudan çalıştırılırsa burası işle
     run_eda(data)  # 2) kalite kontrol + özet tablo
     X_scaled = build_scaled_features(data)  # 3) log1p + StandardScaler uygula
     select_k(X_scaled)  # 4) k=2..10 için elbow + silhouette taraması
-    check_stability(X_scaled)  # 5) farklı tohumlarla kararlılık (ARI) kontrolü
-    final_model_and_pca(data, X_scaled)  # 6) nihai model + PCA grafiği
-    run_scaling_comparison(data)  # 7) bonus karşılaştırma
+    stab = check_stability(X_scaled)  # 5) farklı tohumlarla kararlılık (ARI) kontrolü
+    _, sil, var_ratio = final_model_and_pca(data, X_scaled)  # 6) nihai model + PCA grafiği
+    profil = build_segment_profile(data)  # 7) orijinal birimlerde segment profili
+    channel_crosstab(data)  # 8) küme x Channel doğrulama tablosu
+    adlar, oneriler = name_clusters(data, profil)  # 9) küme adları ve öneriler
+    write_report_and_metrics(data, profil, adlar, oneriler, stab, sil, var_ratio)  # 10) rapor + JSON
+    run_scaling_comparison(data)  # 11) bonus karşılaştırma
+    print("\n=== SEGMENT PROFİLİ (m.u.) ===")
+    print(profil.to_string())
     print(f"\nTamamlandı. Çıktılar '{OUT_DIR}/' klasörüne yazıldı.")  # bitiş mesajı

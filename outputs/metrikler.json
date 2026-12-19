@@ -1,0 +1,13 @@
+{
+  "k": 3,
+  "silhouette": 0.2594,
+  "ari_ortalama": 0.982,
+  "ari_en_dusuk": 0.9615,
+  "pca_varyans_pc1": 0.4408,
+  "pca_varyans_pc2": 0.2719,
+  "kume_boyutlari": {
+    "0": 213,
+    "1": 147,
+    "2": 80
+  }
+}
